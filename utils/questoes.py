@@ -36,25 +36,36 @@ def validar_questao(q) -> bool:
     try:
         if q["tipo"] not in TIPOS or not str(q["enunciado"]).strip():
             return False
+
         if q["tipo"] == "multipla_escolha":
             alts = q["alternativas"]
-            return len(alts) >= 2 and isinstance(q["resposta_correta"], int) \
-                and 0 <= q["resposta_correta"] < len(alts)
+            resposta = q["resposta_correta"]
+
+            return (
+                isinstance(alts, list)
+                and len(alts) >= 2
+                and isinstance(resposta, str)
+                and resposta in LETRAS[:len(alts)]
+            )
+
         if q["tipo"] == "verdadeiro_falso":
             return isinstance(q["resposta_correta"], bool)
+
         return bool(str(q["resposta_correta"]).strip())
+
     except (KeyError, TypeError):
         return False
 
 
 def texto_gabarito(q) -> str:
     if q["tipo"] == "multipla_escolha":
-        i = q["resposta_correta"]
+        i = LETRAS.index(q["resposta_correta"])
         return f"{LETRAS[i]}) {q['alternativas'][i]}"
+
     if q["tipo"] == "verdadeiro_falso":
         return "Verdadeiro" if q["resposta_correta"] else "Falso"
-    return str(q["resposta_correta"])
 
+    return str(q["resposta_correta"])
 
 
 
