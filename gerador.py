@@ -69,7 +69,7 @@ Formato da resposta:
     "Alternativa C",
     "Alternativa D"
   ],
-  "resposta_correta": "B",
+  "resposta_correta": "<LETRA_CORRETA>",
   "explicacao": "Explicação da resposta"
 }}
 

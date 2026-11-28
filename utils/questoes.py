@@ -69,12 +69,37 @@ def texto_gabarito(q) -> str:
 
 
 
+
 def corrigir(q, resposta) -> bool:
     if resposta is None or resposta == "":
         return False
+
     if q["tipo"] == "multipla_escolha":
-        return resposta == q["resposta_correta"]
+        correta = q["resposta_correta"]
+
+        # Converte letras (A, B, C, D) para índices (0, 1, 2, 3)
+        if isinstance(correta, str):
+            correta = correta.strip().upper()
+
+            if correta in LETRAS:
+                correta = LETRAS.index(correta)
+            else:
+                try:
+                    correta = int(correta)
+                except ValueError:
+                    return False
+
+        try:
+            resposta = int(resposta)
+        except (ValueError, TypeError):
+            return False
+
+        return resposta == correta
+
     if q["tipo"] == "verdadeiro_falso":
         return (resposta == "Verdadeiro") == q["resposta_correta"]
-    return resposta_curta_correta(resposta, q["resposta_correta"])
 
+    return resposta_curta_correta(
+        resposta,
+        q["resposta_correta"]
+    )
