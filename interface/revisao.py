@@ -12,21 +12,72 @@ def renderizar_revisao(questoes):
     rodada = st.session_state.rodada
     chave_indice = f"revisao_indice_{rodada}"
     chave_status = f"revisao_status_{rodada}"
+    chave_foco = f"revisao_foco_{rodada}"
+    chave_concluida = f"revisao_concluida_{rodada}"
     st.session_state.setdefault(chave_indice, 0)
     st.session_state.setdefault(chave_status, {})
+    st.session_state.setdefault(chave_foco, None)
+    st.session_state.setdefault(chave_concluida, False)
 
-    indice = min(st.session_state[chave_indice], len(questoes) - 1)
-    st.session_state[chave_indice] = indice
-    questao = questoes[indice]
     status = st.session_state[chave_status]
+    foco = st.session_state[chave_foco]
+    indices = list(range(len(questoes))) if foco is None else foco
+    if st.session_state[chave_concluida]:
+        dominadas = sum(status.get(i) == "Já sabia" for i in range(len(questoes)))
+        revisar = [i for i in range(len(questoes)) if status.get(i) == "Preciso revisar"]
+        sem_marcacao = len(questoes) - dominadas - len(revisar)
+
+        st.subheader("Resumo do estudo")
+        st.write("Você concluiu a revisão guiada. Veja o que marcou:")
+        c1, c2, c3 = st.columns(3)
+        c1.metric("Já sabia", f"{dominadas} de {len(questoes)}")
+        c2.metric("Para revisar", len(revisar))
+        c3.metric("Sem marcação", sem_marcacao)
+
+        if revisar:
+            st.markdown("**Questões que você marcou para revisar**")
+            for original in revisar:
+                tema = questoes[original].get("tema", "Tema não identificado")
+                st.markdown(f"- Questão {original + 1}: **{tema}**")
+            if st.button("Refazer apenas as questões para revisar", type="primary"):
+                for original in revisar:
+                    st.session_state[f"revisao_revelada_{rodada}_{original}"] = False
+                st.session_state[chave_foco] = revisar
+                st.session_state[chave_indice] = 0
+                st.session_state[chave_concluida] = False
+                st.rerun()
+        else:
+            st.success("Você não marcou nenhuma questão para revisar.")
+
+        if foco is not None and st.button("Voltar ao resumo geral"):
+            st.session_state[chave_foco] = None
+            st.session_state[chave_indice] = 0
+            st.session_state[chave_concluida] = True
+            st.rerun()
+        return
+
+    if not indices:
+        st.info("Não há questões marcadas para refazer.")
+        if st.button("Voltar ao resumo geral"):
+            st.session_state[chave_foco] = None
+            st.session_state[chave_concluida] = True
+            st.rerun()
+        return
+
+    indice_lista = min(st.session_state[chave_indice], len(indices) - 1)
+    st.session_state[chave_indice] = indice_lista
+    indice = indices[indice_lista]
+    questao = questoes[indice]
     chave_revelada = f"revisao_revelada_{rodada}_{indice}"
 
-    st.subheader("Estudo guiado")
+    titulo = "Refazer questões para revisar" if foco is not None else "Estudo guiado"
+    st.subheader(titulo)
     st.caption("Tente responder mentalmente antes de revelar o gabarito.")
-    st.progress((indice + 1) / len(questoes), text=f"Questão {indice + 1} de {len(questoes)}")
+    st.progress((indice_lista + 1) / len(indices), text=f"Questão {indice_lista + 1} de {len(indices)}")
 
     with st.container(border=True):
         st.markdown(f"**{TIPOS[questao['tipo']]}**")
+        st.caption(f"Tema: {questao.get('tema', 'Tema não identificado')}")
         st.markdown(questao["enunciado"])
 
         if questao["tipo"] == "multipla_escolha":
@@ -57,13 +108,17 @@ def renderizar_revisao(questoes):
             st.rerun()
 
     anteriores, proxima = st.columns(2)
-    if anteriores.button("← Anterior", disabled=indice == 0, use_container_width=True):
-        st.session_state[chave_indice] = indice - 1
+    if anteriores.button("← Anterior", disabled=indice_lista == 0, use_container_width=True):
+        st.session_state[chave_indice] = indice_lista - 1
         st.rerun()
-    if proxima.button("Próxima →", disabled=indice == len(questoes) - 1, use_container_width=True):
-        st.session_state[chave_indice] = indice + 1
+    if indice_lista < len(indices) - 1:
+        if proxima.button("Próxima →", use_container_width=True):
+            st.session_state[chave_indice] = indice_lista + 1
+            st.rerun()
+    elif proxima.button("Concluir estudo →", type="primary", use_container_width=True):
+        st.session_state[chave_concluida] = True
         st.rerun()
 
     dominadas = sum(valor == "Já sabia" for valor in status.values())
     revisar = sum(valor == "Preciso revisar" for valor in status.values())
-    st.caption(f"Marcadas: {dominadas} já sabia · {revisar} para revisar")
+    st.caption(f"Até agora: {dominadas} já sabia · {revisar} para revisar")

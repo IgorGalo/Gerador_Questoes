@@ -24,6 +24,7 @@ def renderizar_simulado(
             st.markdown(
                 f"**Questão {i + 1}** · _{TIPOS[q['tipo']]}_"
             )
+            st.caption(f"Tema: {q.get('tema', 'Tema não identificado')}")
 
             st.markdown(q["enunciado"])
 

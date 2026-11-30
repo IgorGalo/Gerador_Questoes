@@ -302,12 +302,14 @@ SCHEMA_MULTIPLA_ESCOLHA = {
             "minItems": 3,
             "maxItems": 3,
         },
+        "e_tema": {"type": "string"},
     },
     "required": [
         "a_trecho",
         "b_enunciado",
         "c_alternativa_correta",
         "d_alternativas_incorretas",
+        "e_tema",
     ],
 }
 
@@ -316,8 +318,9 @@ SCHEMA_VERDADEIRO_FALSO = {
     "properties": {
         "a_trecho": {"type": "string"},
         "b_afirmacao": {"type": "string"},
+        "c_tema": {"type": "string"},
     },
-    "required": ["a_trecho", "b_afirmacao"],
+    "required": ["a_trecho", "b_afirmacao", "c_tema"],
 }
 
 SCHEMA_RESPOSTA_CURTA = {
@@ -326,8 +329,9 @@ SCHEMA_RESPOSTA_CURTA = {
         "a_trecho": {"type": "string"},
         "b_pergunta": {"type": "string"},
         "c_resposta": {"type": "string"},
+        "d_tema": {"type": "string"},
     },
-    "required": ["a_trecho", "b_pergunta", "c_resposta"],
+    "required": ["a_trecho", "b_pergunta", "c_resposta", "d_tema"],
 }
 
 SCHEMA_VEREDITO = {
@@ -350,6 +354,7 @@ Preencha os campos nesta ordem:
 - b_enunciado: pergunta sobre essa informação. Cite explicitamente o assunto (por exemplo, o nome do jogo ou do conceito), para que a pergunta faça sentido sem a passagem.
 - c_alternativa_correta: a resposta certa, de acordo com o trecho copiado.
 - d_alternativas_incorretas: exatamente 3 alternativas erradas, plausíveis, do mesmo tipo da resposta certa e que NÃO estejam corretas segundo a passagem.
+- e_tema: rótulo curto e específico (2 a 6 palavras) para o assunto central da questão. Use termos presentes na passagem; não escreva "tema geral" ou "conteúdo do texto".
 
 Não use letras (A, B, C, D) nas alternativas. Não use informações externas à passagem.
 Não faça perguntas genéricas que apenas peçam para identificar o conteúdo da passagem, como "Qual jogo é descrito nesta passagem?". O enunciado precisa mencionar um nome ou fato específico da passagem e perguntar algo sobre ele.
@@ -381,6 +386,9 @@ Leia a passagem e elabore UMA afirmação para uma questão de verdadeiro ou fal
 Preencha os campos nesta ordem:
 - a_trecho: copie LITERALMENTE da passagem a frase usada.
 - b_afirmacao: {instrucao} Cite explicitamente o assunto (por exemplo, o nome do jogo ou do conceito). Escreva apenas a afirmação, em uma frase.
+- c_tema: rótulo curto e específico (2 a 6 palavras) para o assunto da afirmação, usando termos presentes na passagem.
+
+A afirmação deve ser uma frase completa e independente, com sujeito e predicado. Comece com letra maiúscula, termine com ponto final e não comece por fragmentos como "e", "que", "tecnológicas e sociais". Não deixe a frase terminar em uma conjunção ou preposição.
 
 Não use informações externas à passagem.
 
@@ -399,6 +407,7 @@ Preencha os campos nesta ordem:
 - a_trecho: copie LITERALMENTE da passagem a frase que contém a resposta.
 - b_pergunta: pergunta sobre essa informação. Cite explicitamente o assunto (por exemplo, o nome do jogo ou do conceito), para que a pergunta faça sentido sem a passagem.
 - c_resposta: resposta objetiva, com no máximo 1 frase curta, formada SOMENTE por informações afirmadas na passagem.
+- d_tema: rótulo curto e específico (2 a 6 palavras) para o assunto da pergunta, usando termos presentes na passagem.
 
 Regras importantes para a pergunta:
 - Ela deve ser completa, específica e terminar com "?".
@@ -438,6 +447,31 @@ def _explicacao(frase):
     return f'Trecho do texto-base: "{frase}"'
 
 
+def _validar_tema(tema, passagem):
+    palavras = _palavras(tema)
+    if not 2 <= len(palavras) <= 6:
+        raise ValueError("O tema precisa ter de 2 a 6 palavras.")
+    if _cobertura(tema, passagem) < 0.5:
+        raise ValueError("O tema não está suficientemente ligado ao texto-base.")
+    return tema.strip()
+
+
+def _validar_afirmacao(afirmacao):
+    afirmacao = afirmacao.strip()
+    palavras = _palavras(afirmacao)
+    normalizada = _normalizar(afirmacao)
+    if not afirmacao or not afirmacao[0].isupper():
+        raise ValueError("A afirmação deve começar com letra maiúscula e sujeito explícito.")
+    if len(palavras) < 7 or not afirmacao.endswith("."):
+        raise ValueError("A afirmação precisa ser uma frase completa, com ponto final.")
+    conectores = {"e", "que", "se", "de", "da", "do", "das", "dos", "em", "no", "na", "para", "por", "com"}
+    if palavras[0] in {"e", "mas", "que", "quando", "onde", "porque"} or palavras[-1] in conectores:
+        raise ValueError("A afirmação parece um fragmento, sem começo ou final completo.")
+    if re.search(r"\b(?:e|que|se|mas|quando|porque)\s*\.$", normalizada):
+        raise ValueError("A afirmação termina com uma oração incompleta.")
+    return afirmacao
+
+
 def _questao_multipla_escolha(passagem, seed, temperatura):
     dados, n = gerar_json(
         prompt_multipla_escolha(passagem),
@@ -447,6 +481,7 @@ def _questao_multipla_escolha(passagem, seed, temperatura):
         temperatura=temperatura,
     )
     frase = _melhor_frase(dados["a_trecho"], passagem)
+    tema = _validar_tema(dados["e_tema"], passagem)
 
     correta = _limpar_alternativa(dados["c_alternativa_correta"])
     incorretas = [_limpar_alternativa(a) for a in dados["d_alternativas_incorretas"]]
@@ -473,6 +508,7 @@ def _questao_multipla_escolha(passagem, seed, temperatura):
             "alternativas": opcoes,
             "resposta_correta": letra,
             "explicacao": _explicacao(frase),
+            "tema": tema,
         },
         n,
     )
@@ -489,9 +525,8 @@ def _questao_verdadeiro_falso(passagem, seed, temperatura):
         temperatura=temperatura,
     )
     frase = _melhor_frase(dados["a_trecho"], passagem)
-    afirmacao = dados["b_afirmacao"].strip()
-    if not afirmacao:
-        raise ValueError("Afirmação vazia.")
+    tema = _validar_tema(dados["c_tema"], passagem)
+    afirmacao = _validar_afirmacao(dados["b_afirmacao"])
 
     # Segunda chamada, determinística: o gabarito só vale se o modelo, ao julgar
     # a afirmação, concordar com o tipo que pedimos (verdadeira ou falsa).
@@ -511,6 +546,7 @@ def _questao_verdadeiro_falso(passagem, seed, temperatura):
             "enunciado": afirmacao,
             "resposta_correta": alvo,
             "explicacao": _explicacao(frase),
+            "tema": tema,
         },
         n1 + n2,
     )
@@ -525,6 +561,7 @@ def _questao_resposta_curta(passagem, seed, temperatura):
         temperatura=temperatura,
     )
     frase = _melhor_frase(dados["a_trecho"], passagem)
+    tema = _validar_tema(dados["d_tema"], passagem)
 
     pergunta = dados["b_pergunta"].strip()
     resposta = dados["c_resposta"].strip()
@@ -557,6 +594,7 @@ def _questao_resposta_curta(passagem, seed, temperatura):
             "enunciado": pergunta,
             "resposta_correta": resposta,
             "explicacao": _explicacao(frase),
+            "tema": tema,
         },
         n,
     )
