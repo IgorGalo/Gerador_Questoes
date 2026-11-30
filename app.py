@@ -23,6 +23,7 @@ from utils.questoes import validar_questao
 from interface.barra_lateral import renderizar_barra_lateral
 from interface.revisao import renderizar_revisao
 from interface.simulado import renderizar_simulado
+from interface.estilo import aplicar_estilo_visual, renderizar_cabecalho
 
 try:
     from gerador import gerar_questoes
@@ -36,6 +37,7 @@ except ModuleNotFoundError as e:
 
 # ---------- estado ----------
 st.set_page_config(page_title="Gerador de Questões", page_icon="📝", layout="wide")
+aplicar_estilo_visual()
 for chave, valor in {
     "questoes": [],
     "rodada": 0,
@@ -45,8 +47,7 @@ for chave, valor in {
 }.items():
     st.session_state.setdefault(chave, valor)
 
-st.title("📝 Gerador Inteligente de Questões")
-st.caption("Cole um texto didático ou envie um TXT e gere questões de revisão com gabarito.")
+renderizar_cabecalho()
 if USANDO_MOCK:
     st.warning("Modo demonstração: `gerador.py` não encontrado, usando questões de exemplo (`gerador_mock.py`).")
 

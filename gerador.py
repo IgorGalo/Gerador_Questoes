@@ -15,9 +15,8 @@ bastante quando recebem o texto inteiro):
 - O modelo precisa primeiro COPIAR do texto a frase que fundamenta a questão
   (campo "a_trecho"). O código confere se a frase realmente existe na passagem.
 - A explicação não é inventada pelo modelo: é a citação literal do texto-base.
-- Verdadeiro/falso: uma segunda chamada (determinística) verifica se a afirmação
-  gerada realmente é verdadeira ou falsa conforme a passagem; se não bater com o
-  tipo pedido, a afirmação é descartada. O gabarito nunca é "chutado" pelo código.
+- O prompt orienta o modelo a conferir as afirmações com a passagem; validações
+  locais rejeitam frases incompletas ou sem contexto suficiente.
 - Múltipla escolha: o modelo gera a alternativa correta e 3 incorretas; o código
   embaralha e calcula a letra, e rejeita alternativas incorretas que aparecem
   integralmente na passagem (poderiam estar certas).
@@ -31,6 +30,7 @@ import random
 import re
 import time
 import unicodedata
+from contextvars import ContextVar
 import urllib.error
 import urllib.request
 
@@ -41,9 +41,12 @@ MODELO = "hf.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF:Q4_K_M"
 N_CTX = 4096
 TIMEOUT = 600  # segundos (CPU lenta + primeira carga podem demorar)
 LETRAS = ["A", "B", "C", "D"]
-TENTATIVAS = 3
+ORCAMENTO_QUESTAO_S = 25  # após isso: sem novas tentativas nem checagem cega
+TENTATIVAS = 4  # mais chances por questão: qualidade vale mais que velocidade
 
 _modelo_pronto = False
+_FALHAS = {}  # etapa -> quantidade de candidatas rejeitadas (diagnóstico)
+_medicao_modelo_atual = ContextVar("medicao_modelo_atual", default=None)
 
 
 # ----------------------------------------------------------------------------
@@ -73,6 +76,14 @@ def _requisicao(caminho, corpo=None, timeout=TIMEOUT):
         ) from erro
 
 
+VERBOSO = False  # True para ver detalhes (tentativas, passagens, avisos extras) no terminal
+
+
+def _log(msg):
+    if VERBOSO:
+        print(msg)
+
+
 def carregar_modelo():
     """
     Garante que o servidor do Ollama está no ar e que o modelo está baixado.
@@ -82,7 +93,6 @@ def carregar_modelo():
     if _modelo_pronto:
         return MODELO
 
-    print("Verificando o Ollama...")
     instalados = _requisicao("/api/tags", timeout=10).get("models", [])
     nomes = {m.get("name", "") for m in instalados} | {
         m.get("model", "") for m in instalados
@@ -91,10 +101,9 @@ def carregar_modelo():
     if not any(n == MODELO or n.startswith(MODELO) for n in nomes):
         print(f"Baixando o modelo {MODELO} (só na primeira vez)...")
         _requisicao("/api/pull", {"model": MODELO, "stream": False})
-        print("Download concluído!")
+        print("Download concluído.")
 
     _modelo_pronto = True
-    print("Modelo pronto!")
     return MODELO
 
 
@@ -108,17 +117,23 @@ def gerar_json(prompt, schema, max_tokens, seed=None, temperatura=0.6):
     if seed is not None:
         opcoes["seed"] = seed
 
-    resposta = _requisicao(
-        "/api/chat",
-        {
-            "model": MODELO,
-            "messages": [{"role": "user", "content": prompt}],
-            "stream": False,
-            "format": schema,
-            "options": opcoes,
-            "keep_alive": "30m",
-        },
-    )
+    inicio_modelo = time.perf_counter()
+    try:
+        resposta = _requisicao(
+            "/api/chat",
+            {
+                "model": MODELO,
+                "messages": [{"role": "user", "content": prompt}],
+                "stream": False,
+                "format": schema,
+                "options": opcoes,
+                "keep_alive": "30m",
+            },
+        )
+    finally:
+        medicao = _medicao_modelo_atual.get()
+        if medicao is not None:
+            medicao["tempo_modelo"] += time.perf_counter() - inicio_modelo
 
     if resposta.get("done_reason") == "length":
         raise ValueError("Resposta truncada (max_tokens insuficiente).")
@@ -249,41 +264,70 @@ def _validar_enunciado_multipla_escolha(enunciado, passagem, correta):
             raise ValueError("A resposta é um ano de lançamento, mas a pergunta pede um período histórico.")
 
 
-def dividir_trechos(texto, max_chars=500, min_chars=80):
-    """Divide o texto-base em passagens curtas (uma questão por passagem)."""
-    blocos = [b.strip() for b in texto.split("\n") if b.strip()]
+_RE_TITULO_INLINE = re.compile(r"^(?P<nome>[^:()\n]{2,80}?)\s*\((?P<detalhe>[^)]{2,70})\)\s*:\s+")
 
-    trechos = []
-    for bloco in blocos:
-        if len(bloco) <= max_chars:
-            trechos.append(bloco)
+
+def dividir_trechos_com_titulo(texto, max_chars=500, min_chars=80):
+    """Divide o texto em passagens curtas, cada uma com o seu tópico.
+
+    Devolve uma lista de (titulo, trecho, nome):
+    - titulo: "Nome (detalhe)" quando o parágrafo começa assim, ou o último título
+      de seção (linha curta sem pontuação final) visto antes dele; None se não houver;
+    - nome: só quando o título vem do próprio parágrafo ("Nome (detalhe): ...");
+      é usado para contextualizar perguntas que não citam o tópico.
+    """
+    itens = []
+    secao = None
+    for linha in (b.strip() for b in texto.split("\n")):
+        if not linha:
+            continue
+        if len(linha) < min_chars and not linha.endswith((".", "!", "?", ":", ";")):
+            secao = linha  # título de seção: vira o tópico dos parágrafos seguintes
+            continue
+
+        titulo, nome, prefixo = secao, None, ""
+        m = _RE_TITULO_INLINE.match(linha)
+        if m:
+            nome = m.group("nome").strip()
+            titulo = f"{nome} ({m.group('detalhe').strip()})"
+            prefixo = titulo + ": "
+
+        if len(linha) <= max_chars:
+            itens.append((titulo, linha, nome))
             continue
         atual = ""
-        for frase in _frases(bloco):
+        for frase in _frases(linha):
             if atual and len(atual) + 1 + len(frase) > max_chars:
-                trechos.append(atual)
-                atual = frase
+                itens.append((titulo, atual, nome))
+                atual = prefixo + frase  # continuação mantém o tópico à vista
             else:
                 atual = (atual + " " + frase).strip()
         if atual:
-            trechos.append(atual)
+            itens.append((titulo, atual, nome))
 
-    # Junta trechos muito curtos (títulos, linhas soltas) ao seguinte.
-    final, pendente = [], ""
-    for t in trechos:
-        t = (pendente + " " + t).strip() if pendente else t
+    # Junta passagens muito curtas à seguinte.
+    final, pend = [], None
+    for titulo, t, nome in itens:
+        if pend:
+            t = pend[1] + " " + t
+            titulo, nome = titulo or pend[0], nome or pend[2]
         if len(t) < min_chars:
-            pendente = t
+            pend = (titulo, t, nome)
         else:
-            final.append(t)
-            pendente = ""
-    if pendente:
+            final.append((titulo, t, nome))
+            pend = None
+    if pend:
         if final:
-            final[-1] += " " + pendente
+            ft = final[-1]
+            final[-1] = (ft[0], ft[1] + " " + pend[1], ft[2])
         else:
-            final.append(pendente)
+            final.append(pend)
 
-    return final or [texto.strip()]
+    return final or [(None, texto.strip(), None)]
+
+
+def dividir_trechos(texto, max_chars=500, min_chars=80):
+    return [t for _, t, _ in dividir_trechos_com_titulo(texto, max_chars, min_chars)]
 
 
 # ----------------------------------------------------------------------------
@@ -334,32 +378,33 @@ SCHEMA_RESPOSTA_CURTA = {
     "required": ["a_trecho", "b_pergunta", "c_resposta", "d_tema"],
 }
 
-SCHEMA_VEREDITO = {
+SCHEMA_AUDITORIA_QUESTAO = {
     "type": "object",
-    "properties": {"veredito": {"type": "string", "enum": ["verdadeiro", "falso"]}},
-    "required": ["veredito"],
+    "properties": {
+        "aprovada": {"type": "boolean"},
+        "motivo": {"type": "string"},
+    },
+    "required": ["aprovada", "motivo"],
 }
-
 
 # ----------------------------------------------------------------------------
 # Prompts
 # ----------------------------------------------------------------------------
 
 def prompt_multipla_escolha(passagem):
-    return f"""Você é um gerador de questões educacionais.
-Leia a passagem e elabore UMA questão de múltipla escolha, em português, baseada exclusivamente nela.
+    return f"""Você cria questões de estudo a partir de uma passagem. Escreva em português e use SOMENTE a passagem.
 
 Preencha os campos nesta ordem:
-- a_trecho: copie LITERALMENTE da passagem a frase que contém a informação testada.
-- b_enunciado: pergunta sobre essa informação. Cite explicitamente o assunto (por exemplo, o nome do jogo ou do conceito), para que a pergunta faça sentido sem a passagem.
-- c_alternativa_correta: a resposta certa, de acordo com o trecho copiado.
-- d_alternativas_incorretas: exatamente 3 alternativas erradas, plausíveis, do mesmo tipo da resposta certa e que NÃO estejam corretas segundo a passagem.
-- e_tema: rótulo curto e específico (2 a 6 palavras) para o assunto central da questão. Use termos presentes na passagem; não escreva "tema geral" ou "conteúdo do texto".
+- a_trecho: copie LITERALMENTE a frase da passagem que contém a informação testada.
+- b_enunciado: uma pergunta completa, terminada em "?", sobre essa informação. Nomeie o assunto (conceito, pessoa, período...) para que a pergunta faça sentido sem a passagem. Não copie o trecho trocando só o início por uma palavra interrogativa. Não use "principal", "mais importante" ou "primeiro" se o trecho não disser isso.
+- c_alternativa_correta: resposta curta, exatamente como o trecho afirma.
+- d_alternativas_incorretas: 3 respostas erradas, plausíveis e da mesma categoria da correta (todas pessoas, todos lugares, todos períodos...). Nenhuma pode ser correta segundo a passagem.
+- e_tema: 2 a 6 palavras com termos da passagem.
 
-Não use letras (A, B, C, D) nas alternativas. Não use informações externas à passagem.
-Não faça perguntas genéricas que apenas peçam para identificar o conteúdo da passagem, como "Qual jogo é descrito nesta passagem?". O enunciado precisa mencionar um nome ou fato específico da passagem e perguntar algo sobre ele.
-O enunciado deve ser uma pergunta completa e terminar com "?"; não escreva uma afirmação seguida de alternativas. As quatro alternativas devem responder à mesma pergunta e ser da mesma categoria (por exemplo, todas pessoas, todos lugares, ou todos períodos). As alternativas incorretas não precisam estar ausentes do texto inteiro; precisam apenas estar incorretas como resposta a esta pergunta específica.
-Não use anos de lançamento como alternativas para perguntas sobre período histórico; não use datas como alternativas para perguntas sobre locais.
+Bom exemplo: "Em qual organela das plantas ocorre a fotossíntese?"
+Mau exemplo: "Qual é o assunto desta passagem?"
+
+Não use letras (A, B, C, D) nas alternativas. Exatamente uma alternativa deve responder à pergunta.
 
 Passagem:
 \"\"\"
@@ -371,8 +416,8 @@ Passagem:
 def prompt_verdadeiro_falso(passagem, afirmacao_verdadeira):
     if afirmacao_verdadeira:
         instrucao = (
-            "escreva uma afirmação VERDADEIRA: reescreva fielmente a informação "
-            "do trecho, sem acrescentar nada."
+            "escreva uma afirmação VERDADEIRA: reescreva a informação do trecho "
+            "mantendo nomes, datas e números idênticos, sem acrescentar nada."
         )
     else:
         instrucao = (
@@ -380,17 +425,12 @@ def prompt_verdadeiro_falso(passagem, afirmacao_verdadeira):
             "troque UM dado (data, nome, local ou quantidade) por outro incorreto."
         )
 
-    return f"""Você é um gerador de questões educacionais.
-Leia a passagem e elabore UMA afirmação para uma questão de verdadeiro ou falso, em português, baseada exclusivamente nela.
+    return f"""Você cria questões de estudo a partir de uma passagem. Escreva em português e use SOMENTE a passagem.
 
 Preencha os campos nesta ordem:
 - a_trecho: copie LITERALMENTE da passagem a frase usada.
-- b_afirmacao: {instrucao} Cite explicitamente o assunto (por exemplo, o nome do jogo ou do conceito). Escreva apenas a afirmação, em uma frase.
-- c_tema: rótulo curto e específico (2 a 6 palavras) para o assunto da afirmação, usando termos presentes na passagem.
-
-A afirmação deve ser uma frase completa e independente, com sujeito e predicado. Comece com letra maiúscula, termine com ponto final e não comece por fragmentos como "e", "que", "tecnológicas e sociais". Não deixe a frase terminar em uma conjunção ou preposição.
-
-Não use informações externas à passagem.
+- b_afirmacao: {instrucao} Nomeie o assunto. Uma única frase completa, com sujeito e predicado, começando com maiúscula e terminando com ponto final. Não una partes de frases diferentes e não misture várias ideias.
+- c_tema: 2 a 6 palavras com termos da passagem.
 
 Passagem:
 \"\"\"
@@ -400,23 +440,16 @@ Passagem:
 
 
 def prompt_resposta_curta(passagem):
-    return f"""Você é um gerador de questões educacionais.
-Leia a passagem e elabore UMA pergunta de resposta curta, em português, baseada exclusivamente nela.
+    return f"""Você cria questões de estudo a partir de uma passagem. Escreva em português e use SOMENTE a passagem.
 
 Preencha os campos nesta ordem:
-- a_trecho: copie LITERALMENTE da passagem a frase que contém a resposta.
-- b_pergunta: pergunta sobre essa informação. Cite explicitamente o assunto (por exemplo, o nome do jogo ou do conceito), para que a pergunta faça sentido sem a passagem.
-- c_resposta: resposta objetiva, com no máximo 1 frase curta, formada SOMENTE por informações afirmadas na passagem.
-- d_tema: rótulo curto e específico (2 a 6 palavras) para o assunto da pergunta, usando termos presentes na passagem.
+- a_trecho: copie LITERALMENTE a frase da passagem que contém a resposta.
+- b_pergunta: pergunta completa e gramaticalmente natural, terminada em "?", sobre UM fato dessa frase (quem, onde, quando, qual, por que). Nomeie o assunto para que a pergunta faça sentido sem a passagem. A resposta NÃO pode aparecer dentro da pergunta. Não copie a frase transformando-a em pergunta. Não use "principal" ou "mais importante" se o trecho não disser isso.
+- c_resposta: de 1 a 6 palavras, copiadas do trecho, que respondem exatamente à pergunta.
+- d_tema: 2 a 6 palavras com termos da passagem.
 
-Regras importantes para a pergunta:
-- Ela deve ser completa, específica e terminar com "?".
-- Não escreva perguntas genéricas como "Qual é o nome do jogo?", "O que é o jogo?" ou "Quem é ele?".
-- Inclua no enunciado o nome da pessoa, jogo ou conceito relevante e pergunte um fato que a passagem responda diretamente.
-- A resposta deve responder exatamente à pergunta e não pode acrescentar parentescos, causas ou acontecimentos ausentes do trecho.
-- Confira a categoria solicitada: perguntas iniciadas por "Onde" devem ter um lugar como resposta; perguntas sobre quando/ano devem ter uma data ou período. Não responda uma pergunta sobre local com uma data.
-
-Não use informações externas à passagem.
+Bom exemplo: "Onde ocorre a fotossíntese nas plantas?" → "nos cloroplastos".
+Mau exemplo: "O que as plantas realizam?" (vaga) ou "Onde a Inglaterra possuía...?" (copia a frase).
 
 Passagem:
 \"\"\"
@@ -425,18 +458,58 @@ Passagem:
 """
 
 
-def prompt_verificacao(passagem, afirmacao):
-    return f"""Leia a passagem e julgue a afirmação usando SOMENTE a passagem.
+def prompt_auditoria_questao(passagem, questao):
+    """Verifica se enunciado e gabarito realmente combinam com a evidência."""
+    tipo = questao["tipo"]
+    if tipo == "multipla_escolha":
+        alternativas = "\n".join(
+            f"{LETRAS[i]}) {texto}"
+            for i, texto in enumerate(questao["alternativas"])
+        )
+        item = (
+            f"Questão: {questao['enunciado']}\nAlternativas:\n{alternativas}\n"
+            f"Gabarito: {questao['resposta_correta']}"
+        )
+        verificacao = (
+            "Resolva a pergunta usando apenas a passagem. Rejeite se ela pedir uma relação "
+            "que o trecho não afirma (por exemplo, dizer qual foi o primeiro país quando o texto "
+            "apenas lista países), se o enunciado não for autocontido, se o gabarito não responder "
+            "exatamente ao que foi perguntado, ou se mais de uma alternativa puder responder. "
+            "Confira também se as quatro opções pertencem à mesma categoria."
+        )
+    elif tipo == "verdadeiro_falso":
+        item = (
+            f"Afirmação: {questao['enunciado']}\nGabarito: "
+            f"{'Verdadeiro' if questao['resposta_correta'] else 'Falso'}"
+        )
+        verificacao = (
+            "Confira cada afirmação factual contra a passagem. Rejeite fragmentos, frases com "
+            "sujeito ou relação distorcidos, mais de uma ideia independente, ou gabarito incompatível."
+        )
+    else:
+        item = (
+            f"Pergunta: {questao['enunciado']}\nResposta esperada: "
+            f"{questao['resposta_correta']}"
+        )
+        verificacao = (
+            "Identifique o que a pergunta solicita (pessoa, lugar, data, causa ou fato) e confira "
+            "se a resposta esperada responde diretamente a isso. Rejeite quando pergunta e resposta "
+            "forem de categorias diferentes, quando a resposta for vaga ou quando a relação não for "
+            "afirmada no trecho. Uma resposta curta equivalente pode ser aceita."
+        )
 
-Passagem:
-\"\"\"
-{passagem}
-\"\"\"
+    return (
+        "Você é um verificador de questões. Avalie somente erros objetivos; "
+        "não use conhecimento externo.\n\n"
+        f"Trecho de evidência:\n<<<\n{passagem}\n>>>\n\n"
+        f"{item}\n\n"
+        f"Verificação: {verificacao}\n\n"
+        "Marque aprovada=true apenas se o trecho sustentar o gabarito e a pergunta "
+        "puder ser respondida exatamente como escrita. Não invente fatos nem exija "
+        "que o gabarito repita toda a passagem. Se faltar evidência ou houver "
+        "incompatibilidade clara, aprove=false. Motivo curto e específico."
+    )
 
-Afirmação: {afirmacao}
-
-Responda "verdadeiro" se a passagem confirma a afirmação. Responda "falso" se a passagem contradiz a afirmação, altera algum dado ou não a sustenta.
-"""
 
 
 # ----------------------------------------------------------------------------
@@ -449,11 +522,20 @@ def _explicacao(frase):
 
 def _validar_tema(tema, passagem):
     palavras = _palavras(tema)
-    if not 2 <= len(palavras) <= 6:
-        raise ValueError("O tema precisa ter de 2 a 6 palavras.")
-    if _cobertura(tema, passagem) < 0.5:
-        raise ValueError("O tema não está suficientemente ligado ao texto-base.")
-    return tema.strip()
+    if 2 <= len(palavras) <= 6 and _cobertura(tema, passagem) >= 0.5:
+        return tema.strip()
+
+    # O tema é um rótulo de navegação, não motivo para descartar uma questão.
+    # Se o modelo não o produzir bem, monta um rótulo curto com palavras do texto.
+    palavras_texto = re.findall(r"[A-Za-zÀ-ÖØ-öø-ÿ0-9]+", passagem)
+    tema_fallback = []
+    for palavra in palavras_texto:
+        normalizada = _normalizar(palavra)
+        if len(normalizada) >= 3 and normalizada not in _STOP:
+            tema_fallback.append(palavra)
+        if len(tema_fallback) == 4:
+            break
+    return " ".join(tema_fallback) if len(tema_fallback) >= 2 else "Tema do material"
 
 
 def _validar_afirmacao(afirmacao):
@@ -472,11 +554,192 @@ def _validar_afirmacao(afirmacao):
     return afirmacao
 
 
+def _resolver_as_cegas(passagem, questao):
+    """Segunda opinião: o modelo resolve a questão SEM ver o gabarito.
+
+    Só vale para múltipla escolha e verdadeiro/falso (respostas objetivas).
+    Se a resposta dele divergir do gabarito, a questão é rejeitada.
+    """
+    tipo = questao["tipo"]
+    if tipo == "multipla_escolha":
+        alternativas = "\n".join(
+            f"{LETRAS[i]}) {t}" for i, t in enumerate(questao["alternativas"])
+        )
+        item = f"Pergunta: {questao['enunciado']}\nAlternativas:\n{alternativas}"
+        opcoes = LETRAS[: len(questao["alternativas"])]
+        gabarito = questao["resposta_correta"]
+        instrucao = "Responda com a letra da única alternativa sustentada pelo trecho."
+    elif tipo == "verdadeiro_falso":
+        item = f"Afirmação: {questao['enunciado']}"
+        opcoes = ["Verdadeiro", "Falso"]
+        gabarito = "Verdadeiro" if questao["resposta_correta"] else "Falso"
+        instrucao = "Responda Verdadeiro se o trecho sustenta a afirmação; caso contrário, Falso."
+    else:
+        return 0
+
+    schema = {
+        "type": "object",
+        "properties": {"resposta": {"type": "string", "enum": list(opcoes)}},
+        "required": ["resposta"],
+    }
+    prompt = (
+        "Use apenas o trecho abaixo, sem conhecimento externo.\n\n"
+        f"Trecho:\n<<<\n{passagem}\n>>>\n\n{item}\n\n{instrucao}"
+    )
+    resultado, tokens = gerar_json(prompt, schema, max_tokens=30, temperatura=0.0)
+    if resultado["resposta"] != gabarito:
+        raise ValueError(
+            f"Checagem cega divergiu (modelo respondeu {resultado['resposta']}, "
+            f"gabarito {gabarito})."
+        )
+    return tokens
+
+
+def _auditar_questao(passagem, questao):
+    """Faz uma checagem semântica única depois das validações locais."""
+    resultado, tokens = gerar_json(
+        prompt_auditoria_questao(passagem, questao),
+        SCHEMA_AUDITORIA_QUESTAO,
+        max_tokens=100,
+        temperatura=0.0,
+    )
+    if not resultado["aprovada"]:
+        motivo = resultado.get("motivo", "pergunta ou gabarito não sustentado")
+        raise ValueError(f"Checagem semântica rejeitou a questão: {motivo}")
+    return tokens
+
+
+
+_RE_DADO = re.compile(r"\b\d+\b|\b[A-ZÀ-Ý][\wÀ-ÿ]{2,}\b")
+_CONTEXTO = {"texto": ""}  # texto-base completo (fonte de substitutos para falsificar)
+
+
+def _dados(texto):
+    """Números e nomes próprios (capitalizados fora do início da frase)."""
+    achados = []
+    for frase in _frases(texto):
+        inicio = len(frase) - len(frase.lstrip())
+        for m in _RE_DADO.finditer(frase):
+            if m.start() > inicio or m.group().isdigit():
+                achados.append(m.group())
+    return achados
+
+
+def _comuns(texto):
+    """Nomes presentes em muitos parágrafos (ex.: o nome da série): não são bons para trocar."""
+    blocos = [b for b in texto.split("\n") if b.strip()]
+    if len(blocos) < 4:
+        return set()
+    contagem = {}
+    for bloco in blocos:
+        for d in {_normalizar(x) for x in _dados(bloco)}:
+            contagem[d] = contagem.get(d, 0) + 1
+    return {d for d, c in contagem.items() if c / len(blocos) > 0.35}
+
+
+def _dado_na_passagem(dado, tokens):
+    return all(p in tokens for p in _normalizar(dado).split())
+
+
+_RE_NOME = re.compile(r"\b[A-ZÀ-Ý][\wÀ-ÿ]{2,}(?:\s+[A-ZÀ-Ý][\wÀ-ÿ]{2,})*\b")
+
+
+def _nomes(texto):
+    """Nomes próprios completos (sequências capitalizadas, ex.: 'Oda Nobunaga')."""
+    achados = []
+    for frase in _frases(texto):
+        inicio = len(frase) - len(frase.lstrip())
+        for m in _RE_NOME.finditer(frase):
+            nome = m.group()
+            if m.start() == inicio and len(nome.split()) == 1:
+                continue  # palavra comum capitalizada só por abrir a frase
+            achados.append(nome)
+    return achados
+
+
+def _anteriores(nome, texto):
+    """Palavras que precedem `nome` no texto (normalizadas)."""
+    return {
+        _normalizar(m.group(1)).strip()
+        for m in re.finditer(rf"([\wÀ-ÿ]+)\s+{re.escape(nome)}\b", texto)
+    }
+
+
+def _falsificar(afirmacao, passagem, texto):
+    """Troca UM número ou nome próprio completo da afirmação verdadeira, tornando-a falsa."""
+    tokens = set(_normalizar(passagem).split())
+    comuns = _comuns(texto)
+
+    def comum(nome):
+        return any(t in comuns for t in _normalizar(nome).split())
+
+    numeros = [d for d in _dados(afirmacao) if d.isdigit() and d in tokens]
+    nomes = [
+        n for n in _nomes(afirmacao)
+        if _dado_na_passagem(n, tokens) and not comum(n)
+    ]
+    if not numeros and not nomes:
+        raise ValueError("Sem número ou nome próprio para falsificar.")
+    alvo = random.choice(numeros or nomes)
+
+    if alvo.isdigit():
+        valor = int(alvo)
+        passo = random.randint(3, 40) if len(alvo) == 4 else random.randint(1, 5)
+        candidatos = [str(valor + passo), str(max(valor - passo, 1))]
+        candidatos = [c for c in candidatos if c != alvo and c not in tokens]
+    else:
+        pool = sorted({
+            n for n in _nomes(texto)
+            if not comum(n) and not _dado_na_passagem(n, tokens)
+        })
+        pool = [n for n in pool if _normalizar(n).strip() not in _normalizar(afirmacao)]
+        mesmo_tamanho = [n for n in pool if len(n.split()) == len(alvo.split())] or pool
+        # Prefere substitutos usados no texto depois da mesma palavra (ex.: "da Noruega" -> "da Inglaterra"),
+        # o que deixa a afirmação falsa mais plausível.
+        prev = _anteriores(alvo, afirmacao)
+        parecidos = [n for n in mesmo_tamanho if prev & _anteriores(n, texto)]
+        candidatos = parecidos or mesmo_tamanho
+    if not candidatos:
+        raise ValueError("Sem substituto adequado para falsificar a afirmação.")
+    novo = random.choice(candidatos)
+    return re.sub(rf"\b{re.escape(alvo)}\b", novo, afirmacao, count=1)
+
+
+def _validar_alternativas(enunciado, correta, incorretas):
+    """Evita gabaritos entregues pelo enunciado, formato diferente ou pergunta dupla."""
+    if _cobertura(correta, enunciado) >= 0.6:
+        raise ValueError("A resposta correta aparece no próprio enunciado.")
+    if re.search(r"\be (quando|onde|qual|quem|como)\b", _normalizar(enunciado)):
+        raise ValueError("O enunciado faz duas perguntas ao mesmo tempo.")
+
+    def numerica(t):
+        return bool(re.search(r"\d", t)) and len(_palavras(t)) <= 3
+
+    formas = [numerica(t) for t in incorretas]
+    if all(formas) or not any(formas):
+        if numerica(correta) != formas[0]:
+            raise ValueError("A alternativa correta tem formato diferente das outras.")
+    if len(correta.split()) > 2 * max(len(t.split()) for t in incorretas) + 1:
+        raise ValueError("A alternativa correta é muito mais longa que as outras.")
+
+
+def _contextualizar(questao, titulo, nome):
+    """Mostra o tópico no rótulo e cita-o no enunciado quando a pergunta não o menciona."""
+    if titulo:
+        questao["tema"] = titulo
+    if nome:
+        enun = " ".join(_normalizar(questao["enunciado"]).split())
+        nn = " ".join(_normalizar(nome).split())
+        ultimo = nn.split()[-1] if nn else ""
+        if nn and nn not in enun and not (len(ultimo) >= 5 and ultimo in enun.split()):
+            questao["enunciado"] = f"Sobre {nome}: {questao['enunciado']}"
+
+
 def _questao_multipla_escolha(passagem, seed, temperatura):
     dados, n = gerar_json(
         prompt_multipla_escolha(passagem),
         SCHEMA_MULTIPLA_ESCOLHA,
-        max_tokens=400,
+        max_tokens=550,
         seed=seed,
         temperatura=temperatura,
     )
@@ -495,11 +758,12 @@ def _questao_multipla_escolha(passagem, seed, temperatura):
         raise ValueError("Alternativas repetidas, vazias ou em número errado.")
     if _cobertura(correta, passagem) < 0.6:
         raise ValueError("A alternativa correta não está ancorada na passagem.")
-    random.shuffle(opcoes)
-    letra = LETRAS[opcoes.index(correta)]
 
     enunciado = dados["b_enunciado"].strip()
     _validar_enunciado_multipla_escolha(enunciado, passagem, correta)
+    _validar_alternativas(enunciado, correta, incorretas)
+    random.shuffle(opcoes)
+    letra = LETRAS[opcoes.index(correta)]
 
     return (
         {
@@ -517,8 +781,11 @@ def _questao_multipla_escolha(passagem, seed, temperatura):
 def _questao_verdadeiro_falso(passagem, seed, temperatura):
     alvo = random.choice([True, False])
 
+    # O modelo escreve só afirmações VERDADEIRAS (ele não falsifica de forma
+    # confiável: devolvia a frase intacta). A falsa é feita no código, trocando
+    # um número ou nome próprio, o que garante que ela realmente seja falsa.
     dados, n1 = gerar_json(
-        prompt_verdadeiro_falso(passagem, alvo),
+        prompt_verdadeiro_falso(passagem, True),
         SCHEMA_VERDADEIRO_FALSO,
         max_tokens=300,
         seed=seed,
@@ -527,18 +794,13 @@ def _questao_verdadeiro_falso(passagem, seed, temperatura):
     frase = _melhor_frase(dados["a_trecho"], passagem)
     tema = _validar_tema(dados["c_tema"], passagem)
     afirmacao = _validar_afirmacao(dados["b_afirmacao"])
-
-    # Segunda chamada, determinística: o gabarito só vale se o modelo, ao julgar
-    # a afirmação, concordar com o tipo que pedimos (verdadeira ou falsa).
-    julgamento, n2 = gerar_json(
-        prompt_verificacao(passagem, afirmacao),
-        SCHEMA_VEREDITO,
-        max_tokens=20,
-        temperatura=0.0,
-    )
-    veredito = julgamento["veredito"] == "verdadeiro"
-    if veredito != alvo:
-        raise ValueError("A verificação discordou do tipo de afirmação pedido.")
+    if len(afirmacao) > 230 or len(_frases(afirmacao)) > 1:
+        raise ValueError("A afirmação deve ter uma única frase curta.")
+    tokens = set(_normalizar(passagem).split())
+    if any(not _dado_na_passagem(d, tokens) for d in _dados(afirmacao)):
+        raise ValueError("A afirmação contém número ou nome que não está na passagem.")
+    if not alvo:
+        afirmacao = _falsificar(afirmacao, passagem, _CONTEXTO["texto"])
 
     return (
         {
@@ -548,7 +810,7 @@ def _questao_verdadeiro_falso(passagem, seed, temperatura):
             "explicacao": _explicacao(frase),
             "tema": tema,
         },
-        n1 + n2,
+        n1,
     )
 
 
@@ -569,6 +831,8 @@ def _questao_resposta_curta(passagem, seed, temperatura):
         raise ValueError("Pergunta ou resposta vazia.")
     _validar_pergunta(pergunta, passagem)
     pergunta_norm = _normalizar(pergunta)
+    if _cobertura(resposta, pergunta) >= 0.6:
+        raise ValueError("A resposta aparece dentro da própria pergunta.")
     if pergunta_norm.startswith("onde "):
         lugares_conhecidos = (
             "egito", "roma", "constantinopla", "istambul", "bagda", "japao",
@@ -581,7 +845,7 @@ def _questao_resposta_curta(passagem, seed, temperatura):
             local for local in lugares_conhecidos
             if local in _normalizar(passagem)
         ]
-        if not any(local in resposta_norm for local in locais_mencionados):
+        if locais_mencionados and not any(local in resposta_norm for local in locais_mencionados):
             raise ValueError("A pergunta pede um local, mas a resposta não nomeia um lugar citado no texto.")
     # A resposta precisa estar apoiada na frase citada, não apenas em alguma
     # palavra que apareça em outra parte do bloco.
@@ -607,25 +871,57 @@ CONSTRUTORES = {
 }
 
 
-def gerar_questao(passagem, tipo, enunciados, seed=None):
+def gerar_questao(passagem, tipo, enunciados, seed=None, prazo=None, verificar=True):
     """Gera uma questão sobre `passagem`, com novas tentativas se algo falhar."""
     if tipo not in CONSTRUTORES:
         raise ValueError(f"Tipo de questão desconhecido: {tipo}")
 
     ultimo_erro = None
+    questao_apta = None
+    tokens_geracao = 0
+    inicio_modelo_tentativa_aceita = 0.0
+    medicao = _medicao_modelo_atual.get()
     for tentativa in range(TENTATIVAS):
+        if prazo is not None and tentativa > 0 and time.perf_counter() > prazo:
+            _log("  Orçamento de tempo esgotado.")
+            break
+        inicio_modelo_tentativa = (
+            medicao["tempo_modelo"] if medicao is not None else 0.0
+        )
         semente = None if seed is None else seed + tentativa * 1000
-        temperatura = 0.3 + 0.2 * tentativa  # sobe a cada falha para variar
+        temperatura = 0.15 + 0.2 * tentativa  # começa fiel ao texto e sobe a cada falha
+        fase = "geração"
         try:
             questao, n = CONSTRUTORES[tipo](passagem, semente, temperatura)
+            fase = "repetida"
             if _repetida(questao["enunciado"], enunciados):
                 raise ValueError("Enunciado repetido.")
-            return questao, n
+            # UMA verificação semântica por questão (cada uma é uma chamada ao
+            # modelo): checagem cega para objetivas, auditoria para resposta curta.
+            # Dentro do laço: se reprovar, gera outra questão da mesma passagem.
+            fase = "verificação"
+            if verificar and (prazo is None or time.perf_counter() <= prazo):
+                if tipo == "resposta_curta":
+                    n += _auditar_questao(passagem, questao)
+                else:
+                    n += _resolver_as_cegas(passagem, questao)
+            questao_apta = questao
+            tokens_geracao = n
+            inicio_modelo_tentativa_aceita = inicio_modelo_tentativa
+            break
         except (ValueError, KeyError, TypeError, json.JSONDecodeError) as erro:
             ultimo_erro = erro
-            print(f"  Tentativa {tentativa + 1} falhou: {erro}")
+            _FALHAS[fase] = _FALHAS.get(fase, 0) + 1
+            _log(f"  Tentativa {tentativa + 1} falhou ({fase}): {erro}")
 
-    raise RuntimeError(f"Não foi possível gerar a questão ({tipo}): {ultimo_erro}")
+    if questao_apta is None:
+        raise RuntimeError(f"Não foi possível gerar a questão ({tipo}): {ultimo_erro}")
+
+    if medicao is not None:
+        medicao["tempo_modelo_aceita"] = (
+            medicao["tempo_modelo"] - inicio_modelo_tentativa_aceita
+        )
+    return questao_apta, tokens_geracao
 
 
 # ----------------------------------------------------------------------------
@@ -642,59 +938,66 @@ def gerar_questoes(texto, quantidade, tipos, semente=None, ao_gerar=None):
     if semente is not None:
         random.seed(semente)
 
-    trechos = dividir_trechos(texto)
+    _CONTEXTO["texto"] = texto
+    itens = dividir_trechos_com_titulo(texto)
+    trechos = [t for _, t, _ in itens]
     ordem = list(range(len(trechos)))
     random.shuffle(ordem)
 
-    print(f"Texto-base dividido em {len(trechos)} passagem(ns).")
-    if quantidade > len(trechos):
-        print(
-            f"Aviso: há mais questões ({quantidade}) do que passagens "
-            f"({len(trechos)}); algumas passagens serão reutilizadas com tipos "
-            "diferentes. Um texto-base maior gera questões mais variadas."
-        )
 
     questoes = []
     enunciados = []
     usadas = 0
-    limite = quantidade * 3
+    limite = quantidade * 15  # teto de segurança; na prática nunca é atingido
+    candidatas = 0  # candidatas testadas para a questão atual
+    _FALHAS.clear()
+    inicio_busca_questao = time.perf_counter()
 
     while len(questoes) < quantidade and usadas < limite:
-        passagem = trechos[ordem[usadas % len(ordem)]]
-        # A cada volta completa nas passagens, desloca o tipo para não repetir
-        # a mesma combinação passagem + tipo.
-        volta = usadas // len(ordem)
-        tipo = tipos[(len(questoes) + volta) % len(tipos)]
+        titulo, passagem, nome = itens[ordem[usadas % len(ordem)]]
+        # Alterna o tipo a cada candidata, mesmo quando uma falha, para que
+        # uma categoria difícil não consuma todo o orçamento de tentativas.
+        tipo = tipos[usadas % len(tipos)]
         usadas += 1
+        candidatas += 1
 
-        inicio = time.perf_counter()
+        medicao_tentativa = {"tempo_modelo": 0.0, "tempo_modelo_aceita": 0.0}
+        token_medicao = _medicao_modelo_atual.set(medicao_tentativa)
         try:
             questao, n_tokens = gerar_questao(
                 passagem,
                 tipo,
                 enunciados,
                 seed=None if semente is None else semente + usadas,
+                prazo=inicio_busca_questao + ORCAMENTO_QUESTAO_S,
+                # Garantia de entrega: depois de 3 candidatas sem sucesso, aceita
+                # a que passar nas validações locais, sem a checagem pelo modelo.
+                verificar=candidatas <= 3,
             )
         except RuntimeError as erro:
-            print(f"Passagem descartada: {erro}")
+            _log(f"Passagem descartada: {erro}")
             continue
-        duracao = time.perf_counter() - inicio
+        finally:
+            _medicao_modelo_atual.reset(token_medicao)
 
-        print(
-            f"[{len(questoes) + 1}/{quantidade}] {tipo}: {duracao:.1f}s, "
-            f"{n_tokens} tokens"
-        )
+        tempo_modelo_aceito = medicao_tentativa["tempo_modelo_aceita"]
+        questao["tempo_modelo_s"] = tempo_modelo_aceito
+        _contextualizar(questao, titulo, nome)
 
+        candidatas = 0
         questoes.append(questao)
         enunciados.append(questao["enunciado"])
+        tempo_ate_adicao = time.perf_counter() - inicio_busca_questao
+        questao["tempo_ate_adicao_s"] = tempo_ate_adicao
+        print(f"[{len(questoes)}/{quantidade}] {tipo} · {tempo_ate_adicao:.0f}s")
         if ao_gerar is not None:
             ao_gerar(list(questoes), quantidade)
+        inicio_busca_questao = time.perf_counter()
 
     if len(questoes) < quantidade:
-        print(
-            f"Aviso: só foi possível gerar {len(questoes)} de {quantidade} "
-            "questões com qualidade aceitável."
-        )
+        print(f"Aviso: só {len(questoes)} de {quantidade} questões passaram nas validações.")
+    if _FALHAS:
+        print("Rejeições por etapa: " + " · ".join(f"{k} {v}" for k, v in _FALHAS.items()))
 
     return questoes
 

@@ -11,11 +11,12 @@ def renderizar_barra_lateral():
 
     # Entrada e configuração
     with st.sidebar:
-        st.header("1. Conteúdo")
+        st.header("1 · Material de estudo")
+        st.caption("Escolha um arquivo ou cole o conteúdo que servirá de base para as questões.")
 
         modo = st.radio(
             "Como enviar o texto?",
-            ["Colar texto", "Enviar arquivo"]
+            ["Colar texto", "Enviar TXT ou PDF"]
         )
 
         texto = ""
@@ -50,7 +51,7 @@ def renderizar_barra_lateral():
                 "Considere enviar um trecho menor."
             )
 
-        st.header("2. Configuração")
+        st.header("2 · Sua prática")
 
         quantidade = st.slider(
             "Quantidade de questões", 1, 20, 5
@@ -62,6 +63,8 @@ def renderizar_barra_lateral():
             default=list(TIPOS),
             format_func=TIPOS.get
         )
+
+        st.caption("As questões aparecerão conforme forem ficando prontas.")
 
         gerar = st.button(
             "Gerar questões",

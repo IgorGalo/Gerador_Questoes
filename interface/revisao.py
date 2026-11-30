@@ -1,3 +1,5 @@
+from html import escape
+
 import streamlit as st
 
 from utils.questoes import TIPOS, LETRAS, texto_gabarito
@@ -77,7 +79,8 @@ def renderizar_revisao(questoes):
 
     with st.container(border=True):
         st.markdown(f"**{TIPOS[questao['tipo']]}**")
-        st.caption(f"Tema: {questao.get('tema', 'Tema não identificado')}")
+        tema = escape(str(questao.get("tema", "Tema não identificado")))
+        st.markdown(f'<span class="topic-pill">✦ {tema}</span>', unsafe_allow_html=True)
         st.markdown(questao["enunciado"])
 
         if questao["tipo"] == "multipla_escolha":
