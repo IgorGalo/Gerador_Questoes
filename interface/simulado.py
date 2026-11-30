@@ -3,16 +3,22 @@ import streamlit as st
 from utils.questoes import TIPOS, LETRAS, corrigir, texto_gabarito
 
 
-def renderizar_simulado(questoes):
+def renderizar_simulado(
+    questoes,
+    geracao_em_andamento=False,
+    rodada=None,
+    finalizado=None,
+    prefixo_chave="r",
+):
     """Renderiza o simulado e realiza a correção das respostas."""
 
-    fin = st.session_state.finalizado
-    rodada = st.session_state.rodada
+    fin = st.session_state.finalizado if finalizado is None else finalizado
+    rodada = st.session_state.rodada if rodada is None else rodada
 
     st.subheader("Responda às questões")
 
     for i, q in enumerate(questoes):
-        chave = f"r_{rodada}_{i}"
+        chave = f"{prefixo_chave}_{rodada}_{i}"
 
         with st.container(border=True):
             st.markdown(
@@ -65,7 +71,9 @@ def renderizar_simulado(questoes):
 
                 st.write(q.get("explicacao", ""))
 
-    if not fin:
+    if geracao_em_andamento:
+        st.caption("Você já pode responder às questões disponíveis. O botão para finalizar aparecerá quando a geração terminar.")
+    elif not fin:
         if st.button("Finalizar simulado", type="primary"):
             st.session_state.finalizado = True
             st.rerun()
