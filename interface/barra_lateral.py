@@ -16,7 +16,7 @@ def renderizar_barra_lateral():
 
         modo = st.radio(
             "Como enviar o texto?",
-            ["Colar texto", "Enviar TXT ou PDF"]
+            ["Colar texto", "Enviar arquivo TXT"]
         )
 
         texto = ""
@@ -28,7 +28,7 @@ def renderizar_barra_lateral():
                 placeholder="Cole aqui o conteúdo..."
             )
         else:
-            arq = st.file_uploader("Arquivo .txt ou .pdf", type=["txt", "pdf"])
+            arq = st.file_uploader("Arquivo .txt", type=["txt"])
 
             if arq:
                 try:

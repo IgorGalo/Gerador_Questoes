@@ -374,9 +374,9 @@ def renderizar_cabecalho():
         <section class="hero">
           <div class="hero-eyebrow">Seu espaço de aprendizagem</div>
           <h1>Estude com perguntas feitas para você</h1>
-          <p>Transforme um texto ou PDF em uma prática guiada. Responda no seu ritmo e revise os temas que precisam de mais atenção.</p>
+          <p>Transforme um texto em uma prática guiada. Responda no seu ritmo e revise os temas que precisam de mais atenção.</p>
           <div class="hero-tags">
-            <span>📄 Texto ou PDF</span>
+            <span>📄 Texto ou TXT</span>
             <span>🧠 Estudo guiado</span>
             <span>🎯 Simulado interativo</span>
           </div>

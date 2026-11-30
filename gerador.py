@@ -264,6 +264,47 @@ def _validar_enunciado_multipla_escolha(enunciado, passagem, correta):
             raise ValueError("A resposta é um ano de lançamento, mas a pergunta pede um período histórico.")
 
 
+def _reflow(texto):
+    """Reconstrói parágrafos quando o texto vem quebrado por largura de linha (típico de PDF).
+
+    Texto que já tem um parágrafo por linha passa intacto.
+    """
+    linhas = [l.strip() for l in texto.split("\n")]
+    comprimentos = sorted(len(l) for l in linhas if l)
+    if len(comprimentos) < 4:
+        return texto
+    ref = comprimentos[int(len(comprimentos) * 0.8)]  # largura típica de uma linha cheia
+    cheias = sum(0.6 * ref <= c <= ref for c in comprimentos)
+    if ref > 120 or cheias < 0.4 * len(comprimentos):
+        return texto  # já está em parágrafos
+
+    fim = (".", "!", "?", ":", ";")
+    paragrafos, atual, ultima = [], "", 0  # `ultima`: tamanho da última linha lida
+    for linha in linhas:
+        if not linha:
+            if atual:
+                paragrafos.append(atual)
+            atual, ultima = "", 0
+            continue
+        if not atual:
+            atual = linha
+        elif atual.endswith("-") and linha[0].islower():
+            atual = atual[:-1] + linha  # palavra hifenizada na quebra de linha
+        elif ultima >= 0.6 * ref and (
+            not atual.endswith(fim) or ultima >= 0.9 * ref
+        ):
+            atual += " " + linha
+        elif linha[0].islower() and not atual.endswith(fim):
+            atual += " " + linha
+        else:
+            paragrafos.append(atual)
+            atual = linha
+        ultima = len(linha)
+    if atual:
+        paragrafos.append(atual)
+    return "\n".join(paragrafos)
+
+
 _RE_TITULO_INLINE = re.compile(r"^(?P<nome>[^:()\n]{2,80}?)\s*\((?P<detalhe>[^)]{2,70})\)\s*:\s+")
 
 
@@ -278,6 +319,7 @@ def dividir_trechos_com_titulo(texto, max_chars=500, min_chars=80):
     """
     itens = []
     secao = None
+    texto = _reflow(texto)
     for linha in (b.strip() for b in texto.split("\n")):
         if not linha:
             continue
