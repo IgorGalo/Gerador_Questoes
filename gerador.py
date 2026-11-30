@@ -196,6 +196,59 @@ def _limpar_alternativa(texto):
     return re.sub(r"^\s*[A-Da-d][\)\.\-:]\s+", "", texto).strip()
 
 
+def _validar_pergunta(pergunta, passagem):
+    """Rejeita perguntas curtas vagas ou sem forma de pergunta."""
+    pergunta = pergunta.strip()
+    if not pergunta.endswith("?"):
+        raise ValueError("A pergunta precisa terminar com ponto de interrogação.")
+    palavras = _palavras(pergunta)
+    if len(palavras) < 5:
+        raise ValueError("Pergunta incompleta ou vaga demais.")
+    inicios = ("qual", "quais", "quem", "onde", "quando", "como", "por que", "o que", "que")
+    normalizada = _normalizar(pergunta).strip()
+    if not any(normalizada.startswith(inicio) for inicio in inicios):
+        raise ValueError("A pergunta precisa ser formulada de modo explícito.")
+    # A pergunta deve identificar o tema com palavras presentes na passagem,
+    # evitando enunciados sem contexto como "O que aconteceu?".
+    informativas = [p for p in palavras if len(p) >= 4]
+    if not informativas or _cobertura(" ".join(informativas), passagem) < 0.35:
+        raise ValueError("A pergunta não identifica claramente o assunto da passagem.")
+
+
+def _validar_enunciado_multipla_escolha(enunciado, passagem, correta):
+    """Exige que a questão teste um fato identificável, não só a passagem."""
+    normalizado = _normalizar(enunciado)
+    if not enunciado.rstrip().endswith("?"):
+        raise ValueError("Enunciado de múltipla escolha precisa ser uma pergunta completa.")
+    if len(_palavras(enunciado)) < 5:
+        raise ValueError("Enunciado de múltipla escolha incompleto.")
+
+    referencias_genericas = {
+        "jogo", "jogos", "passagem", "trecho", "texto", "historia",
+        "conteudo", "descrito", "descrita", "apresentado", "apresentada",
+        "mencionado", "mencionada", "referido", "referida",
+    }
+    if any(re.search(rf"\b{termo}\b", normalizado) for termo in
+           ("nesta passagem", "nesse trecho", "neste texto", "na passagem")):
+        raise ValueError("Enunciado genérico que depende da passagem para fazer sentido.")
+
+    termos_enunciado = {
+        p for p in _palavras(enunciado)
+        if len(p) >= 4 and p not in referencias_genericas
+    }
+    termos_passagem = set(_palavras(passagem))
+    ancora = termos_enunciado.intersection(termos_passagem)
+    if not ancora:
+        raise ValueError(
+            "Enunciado sem contexto suficiente: mencione um fato específico da passagem, não apenas que ela descreve um jogo."
+        )
+
+    # Evita que a resposta pertença a uma categoria diferente da solicitada.
+    if "periodo historico" in normalizado or "periodo em que" in normalizado:
+        if re.fullmatch(r"(?:19|20)\d{2}", _normalizar(correta).strip()):
+            raise ValueError("A resposta é um ano de lançamento, mas a pergunta pede um período histórico.")
+
+
 def dividir_trechos(texto, max_chars=500, min_chars=80):
     """Divide o texto-base em passagens curtas (uma questão por passagem)."""
     blocos = [b.strip() for b in texto.split("\n") if b.strip()]
@@ -299,6 +352,9 @@ Preencha os campos nesta ordem:
 - d_alternativas_incorretas: exatamente 3 alternativas erradas, plausíveis, do mesmo tipo da resposta certa e que NÃO estejam corretas segundo a passagem.
 
 Não use letras (A, B, C, D) nas alternativas. Não use informações externas à passagem.
+Não faça perguntas genéricas que apenas peçam para identificar o conteúdo da passagem, como "Qual jogo é descrito nesta passagem?". O enunciado precisa mencionar um nome ou fato específico da passagem e perguntar algo sobre ele.
+O enunciado deve ser uma pergunta completa e terminar com "?"; não escreva uma afirmação seguida de alternativas. As quatro alternativas devem responder à mesma pergunta e ser da mesma categoria (por exemplo, todas pessoas, todos lugares, ou todos períodos). As alternativas incorretas não precisam estar ausentes do texto inteiro; precisam apenas estar incorretas como resposta a esta pergunta específica.
+Não use anos de lançamento como alternativas para perguntas sobre período histórico; não use datas como alternativas para perguntas sobre locais.
 
 Passagem:
 \"\"\"
@@ -342,7 +398,14 @@ Leia a passagem e elabore UMA pergunta de resposta curta, em português, baseada
 Preencha os campos nesta ordem:
 - a_trecho: copie LITERALMENTE da passagem a frase que contém a resposta.
 - b_pergunta: pergunta sobre essa informação. Cite explicitamente o assunto (por exemplo, o nome do jogo ou do conceito), para que a pergunta faça sentido sem a passagem.
-- c_resposta: resposta objetiva, com no máximo 2 frases curtas, usando as palavras da passagem.
+- c_resposta: resposta objetiva, com no máximo 1 frase curta, formada SOMENTE por informações afirmadas na passagem.
+
+Regras importantes para a pergunta:
+- Ela deve ser completa, específica e terminar com "?".
+- Não escreva perguntas genéricas como "Qual é o nome do jogo?", "O que é o jogo?" ou "Quem é ele?".
+- Inclua no enunciado o nome da pessoa, jogo ou conceito relevante e pergunte um fato que a passagem responda diretamente.
+- A resposta deve responder exatamente à pergunta e não pode acrescentar parentescos, causas ou acontecimentos ausentes do trecho.
+- Confira a categoria solicitada: perguntas iniciadas por "Onde" devem ter um lugar como resposta; perguntas sobre quando/ano devem ter uma data ou período. Não responda uma pergunta sobre local com uma data.
 
 Não use informações externas à passagem.
 
@@ -397,17 +460,16 @@ def _questao_multipla_escolha(passagem, seed, temperatura):
         raise ValueError("Alternativas repetidas, vazias ou em número errado.")
     if _cobertura(correta, passagem) < 0.6:
         raise ValueError("A alternativa correta não está ancorada na passagem.")
-    for alt in incorretas:
-        if _cobertura(alt, passagem) >= 1.0:
-            raise ValueError("Alternativa incorreta aparece integralmente na passagem.")
-
     random.shuffle(opcoes)
     letra = LETRAS[opcoes.index(correta)]
+
+    enunciado = dados["b_enunciado"].strip()
+    _validar_enunciado_multipla_escolha(enunciado, passagem, correta)
 
     return (
         {
             "tipo": "multipla_escolha",
-            "enunciado": dados["b_enunciado"].strip(),
+            "enunciado": enunciado,
             "alternativas": opcoes,
             "resposta_correta": letra,
             "explicacao": _explicacao(frase),
@@ -468,7 +530,25 @@ def _questao_resposta_curta(passagem, seed, temperatura):
     resposta = dados["c_resposta"].strip()
     if not pergunta or not resposta:
         raise ValueError("Pergunta ou resposta vazia.")
-    if _cobertura(resposta, passagem) < 0.6:
+    _validar_pergunta(pergunta, passagem)
+    pergunta_norm = _normalizar(pergunta)
+    if pergunta_norm.startswith("onde "):
+        lugares_conhecidos = (
+            "egito", "roma", "constantinopla", "istambul", "bagda", "japao",
+            "grecia", "caribe", "terra santa", "florenca", "veneza", "paris",
+            "londres", "inglaterra", "noruega", "lisboa", "masyaf", "alamut",
+            "america do norte", "italia", "franca", "escocia", "siria", "jerusalem",
+        )
+        resposta_norm = _normalizar(resposta)
+        locais_mencionados = [
+            local for local in lugares_conhecidos
+            if local in _normalizar(passagem)
+        ]
+        if not any(local in resposta_norm for local in locais_mencionados):
+            raise ValueError("A pergunta pede um local, mas a resposta não nomeia um lugar citado no texto.")
+    # A resposta precisa estar apoiada na frase citada, não apenas em alguma
+    # palavra que apareça em outra parte do bloco.
+    if _cobertura(resposta, frase) < 0.7:
         raise ValueError("A resposta não está ancorada na passagem.")
 
     return (
@@ -514,8 +594,11 @@ def gerar_questao(passagem, tipo, enunciados, seed=None):
 # API principal (mesma assinatura de antes)
 # ----------------------------------------------------------------------------
 
-def gerar_questoes(texto, quantidade, tipos, semente=None):
-    """Gera `quantidade` questões alternando entre os `tipos` informados."""
+def gerar_questoes(texto, quantidade, tipos, semente=None, ao_gerar=None):
+    """Gera questões e, opcionalmente, notifica após cada questão aprovada.
+
+    `ao_gerar` recebe uma cópia da lista parcial e a quantidade solicitada.
+    """
     carregar_modelo()
 
     if semente is not None:
@@ -566,6 +649,8 @@ def gerar_questoes(texto, quantidade, tipos, semente=None):
 
         questoes.append(questao)
         enunciados.append(questao["enunciado"])
+        if ao_gerar is not None:
+            ao_gerar(list(questoes), quantidade)
 
     if len(questoes) < quantidade:
         print(

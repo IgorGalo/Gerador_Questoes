@@ -15,7 +15,7 @@ def renderizar_barra_lateral():
 
         modo = st.radio(
             "Como enviar o texto?",
-            ["Colar texto", "Enviar arquivo TXT"]
+            ["Colar texto", "Enviar arquivo"]
         )
 
         texto = ""
@@ -27,16 +27,18 @@ def renderizar_barra_lateral():
                 placeholder="Cole aqui o conteúdo..."
             )
         else:
-            arq = st.file_uploader("Arquivo .txt", type=["txt"])
+            arq = st.file_uploader("Arquivo .txt ou .pdf", type=["txt", "pdf"])
 
             if arq:
-                texto = ler_arquivo(arq)
-
-                with st.expander("Pré-visualizar texto"):
-                    st.text(
-                        texto[:1500] +
-                        ("..." if len(texto) > 1500 else "")
-                    )
+                try:
+                    texto = ler_arquivo(arq)
+                    with st.expander("Pré-visualizar texto extraído"):
+                        st.text(
+                            texto[:1500] +
+                            ("..." if len(texto) > 1500 else "")
+                        )
+                except Exception as erro:
+                    st.error(f"Não foi possível ler o arquivo: {erro}")
 
         texto = texto.strip()
 
