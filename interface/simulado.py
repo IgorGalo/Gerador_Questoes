@@ -89,7 +89,10 @@ def renderizar_simulado(
             if fin:
                 ok = corrigir(q, st.session_state.get(chave))
 
-                if q["tipo"] == "resposta_curta" and not ok:
+                resposta_dada = st.session_state.get(chave)
+                if resposta_dada is None or resposta_dada == "":
+                    st.warning("⚪ Sem resposta")
+                elif q["tipo"] == "resposta_curta" and not ok:
                     # A correção automática de respostas abertas é aproximada:
                     # quem decide é o próprio aluno, comparando com o gabarito.
                     nota = _nota_manual(rodada, i)

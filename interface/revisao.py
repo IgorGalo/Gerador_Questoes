@@ -39,7 +39,7 @@ def renderizar_revisao(questoes):
         if revisar:
             st.markdown("**Questões que você marcou para revisar**")
             for original in revisar:
-                tema = questoes[original].get("tema", "Tema não identificado")
+                tema = questoes[original].get("topico") or questoes[original].get("tema", "Tema não identificado")
                 st.markdown(f"- Questão {original + 1}: **{tema}**")
             if st.button("Refazer apenas as questões para revisar", type="primary"):
                 for original in revisar:
